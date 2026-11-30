@@ -5156,9 +5156,9 @@ def run_survey(reason="scheduled", rf_channels=SURVEY_RF_CHANNELS):
                              last_started_at=round(started))
         running = bool(feed_client.lane(lane).get("running"))
         if running:
-            # Tuner A, which nobody is watching (a running tuner B is stopped by nobody but
-            # its idle timer): its stream stops for the sweep, and the always-on keeper, held
-            # off meanwhile (busy_reason), starts it again after.
+            # A tuner nobody is watching. Tuner A's stream stops for the sweep, and the
+            # always-on keeper, held off meanwhile (busy_reason), starts it again after; tuner
+            # B's idle timer would have stopped it about now anyway.
             feed_client.stop(lane)
     device = FEED_CONFIG.lane(lane).device
     channels, stopped = [], None

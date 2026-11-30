@@ -9,7 +9,7 @@ steady a near one is (WNEM 5.1 on RF 30, which drops out now and then). It is da
 a dashboard (GET /api/v1/survey), and the plan never changes under the viewers because of it.
 
 The sweep takes a tuner nobody is using (choose_lane): tuner B while it is stopped, else a
-running tuner nobody has fetched a segment of for WATCHED_SECONDS, never a locked one (a
+running tuner nobody has fetched a segment of for WATCHED_SECONDS (five minutes), never a locked one (a
 recording, VizelVision). Tuner A is always on, so taking it stops its stream for the sweep, and
 the always-on keeper starts it again after. A sweep gives its tuner back to anyone who asks for
 it, between one RF channel and the next (server.preempt_survey). When every tuner is watched or
@@ -36,8 +36,11 @@ INTERVAL_SECONDS = 3600
 SLOT_MINUTE = 20
 RETRY_SECONDS = 600
 # A tuner whose stream a player fetched this recently is being watched. Players fetch a
-# segment every few seconds; the relay to the peer does too.
-WATCHED_SECONDS = 120
+# segment every few seconds, the relay to the peer too; a stream stuck buffering gets no
+# fetches while its viewer waits on it. So this is the pool's own idea of unwatched, the wait
+# before it stops an idle tuner B (server.EXTRA_TUNER_IDLE_SECONDS): the survey never takes a
+# tuner TV Thing would still keep running for its viewer.
+WATCHED_SECONDS = 300
 # How long a tune asking for the survey's tuner waits for it: one RF channel's scan, at most
 # LOCK_TIMEOUT + a weak station's VCT and PAT/PMT reads (VCT_TIMEOUT twice).
 PREEMPT_SECONDS = 12.0
@@ -46,6 +49,10 @@ VCT_TIMEOUT = 3.0
 DWELL_SECONDS = 4.0
 # A driver without a counter answers all ones (viviserv2's lgdt3306a, for BER).
 NOT_SUPPORTED = 0xFFFFFFFF
+# 8VSB needs about 15 dB and a strong local reads 30-something. With no lock, viviserv2's
+# lgdt3306a answers 455.7 dB and 100% signal (its first sweep, RF 2, 2026-11-30): a reading
+# above this says nothing, and an unlocked channel's is left out.
+PLAUSIBLE_SNR_DB = 50.0
 
 
 def next_slot(now, minute=SLOT_MINUTE, interval=INTERVAL_SECONDS):
@@ -105,6 +112,9 @@ def channel_record(first, dwell=None):
     rf = int(first["rf_channel"])
     if not first.get("locked"):
         record = {"rf": rf, "locked": False}
+        snr = first.get("snr_db")
+        if snr is not None and not 0 <= snr <= PLAUSIBLE_SNR_DB:
+            return record
         for key in ("signal_percent", "snr_db"):
             if first.get(key) is not None:
                 record[key] = first[key]

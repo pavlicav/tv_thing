@@ -83,6 +83,9 @@ def test_a_locked_channel_keeps_its_names_and_its_dwell():
 def test_an_empty_channel_keeps_only_its_reading_and_a_missing_counter_is_none():
     assert station_survey.channel_record({"rf_channel": 22, "locked": False, "signal_percent": 8.5,
                                           "snr_db": None}) == {"rf": 22, "locked": False, "signal_percent": 8.5}
+    # viviserv2's lgdt3306a with no lock: a reading that says nothing.
+    assert station_survey.channel_record({"rf_channel": 2, "locked": False, "signal_percent": 100.0,
+                                          "snr_db": 455.7}) == {"rf": 2, "locked": False}
     record = station_survey.channel_record(
         {**WILX, "uncorrected_blocks": station_survey.NOT_SUPPORTED, "lock_ratio": 1.0})
     assert record["uncorrected_blocks"] is None and record["lock_ratio"] == 1.0

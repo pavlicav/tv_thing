@@ -336,7 +336,7 @@ and the reception never change because of it: it is data on how steady each stat
 and on the distant ones that come through now and then.
 
 It takes tuner B while it is stopped, else a running tuner no player has fetched a segment of
-for two minutes; never a locked one. Taking tuner A stops its always-on stream for the sweep
+for five minutes (the pool's own wait before it stops an idle tuner B); never a locked one. Taking tuner A stops its always-on stream for the sweep
 (two to three minutes; `busy_reason` says "Station survey in progress"), and the keeper starts
 it again after. A tuner under survey reads `surveying: true` in `/api/v1/tuners`, still
 `available`, and the pool takes it only when no other tuner can play the channel. A tune, a
@@ -350,7 +350,8 @@ Each RF channel that locks is tuned twice: once for its VCT (names, numbers, TSI
 planned, complete, stopped, channels}`, each channel `{rf, locked, tsid, lock_ratio (the
 share of the 4 s that held lock), signal_percent and snr_db ({min, max, mean}),
 uncorrected_blocks (null where the driver has no counter), names [{number, name}]}`, or, not
-locked, `{rf, locked: false, signal_percent?, snr_db?}`.
+locked, `{rf, locked: false, signal_percent?, snr_db?}` (left out when its SNR is above 50 dB: viviserv2's
+driver answers 455.7 dB with no lock).
 
 * `GET /api/v1/survey?days=7&history=0|1`: `{enabled, setting, status (running, lane,
   rf_channel, last_started_at, last_finished_at, last_complete, last_stopped, last_skipped_at,
