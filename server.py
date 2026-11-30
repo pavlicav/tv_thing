@@ -50,6 +50,7 @@ import signal_health
 import recorder
 import roku_lane
 import station_listings
+import station_survey
 import web_basic
 import sports_guide
 import tuner_pool
@@ -506,6 +507,10 @@ yttv_guide_wakeup = threading.Event()
 ota_guide_status = {"running": False, "last_error": None, "last_attempt": None}
 ota_guide_wakeup = threading.Event()
 always_on_wakeup = threading.Event()
+# The hourly station survey (station_survey.py; run_survey): the lane it sweeps on, None
+# between sweeps, and the flag that asks it to give that tuner back.
+survey_lane = None
+survey_abort = threading.Event()
 _video_encoder_config = None
 _disabled_video_encoders = set()
 _stream_serial = 0
@@ -517,7 +522,23 @@ def busy_reason():
         return "Channel scan in progress"
     if guide_refreshing:
         return "Guide refresh in progress"
+    # Tuner A's: the always-on keeper waits it out, as it does a scan. A survey on tuner B
+    # leaves tuner A alone.
+    if survey_lane == LANE_DIGITAL:
+        return "Station survey in progress"
     return None
+
+
+def preempt_survey(lane=None, timeout=station_survey.PREEMPT_SECONDS):
+    """Have a station survey on ``lane`` (on any, when None) give its tuner back, as a person,
+    a recording or the guide read asking for it outranks the survey. It stops before its next
+    RF channel, so this waits about one channel's scan, a few seconds at most."""
+    if survey_lane is None or (lane is not None and survey_lane != lane):
+        return
+    survey_abort.set()
+    deadline = time.monotonic() + timeout
+    while survey_lane is not None and time.monotonic() < deadline:
+        time.sleep(0.1)
 
 
 def preempt_guide_refresh(timeout=8.0):
@@ -720,6 +741,8 @@ def acquire_tuner_lock(body):
     now = time.time()
     token = body.get("token")
     override = bool(body.get("override"))
+    # A service claiming the tuner outranks the hourly survey on it.
+    preempt_survey(lane)
 
     with lock:
         held = active_lock(lane, now)
@@ -1026,6 +1049,9 @@ def local_tuners():
                 "lock": lock_view(held), "scanning": bool(scanning) and lane == LANE_DIGITAL,
                 # Free for a change: known, unlocked and not sweeping the band.
                 "available": not unknown and held is None and not (scanning and lane == LANE_DIGITAL),
+                # The hourly survey's tuner: still free, but taken last (tuner_pool.choose), as
+                # a tune of it waits for the survey to let go.
+                "surveying": survey_lane == lane,
                 "rf_channels": reception, "tsids": {str(rf): tsid for rf, tsid in tsids.items()},
                 "unscanned": unscanned,
                 # How well it plays what it is on, and this antenna's last word on each RF
@@ -4930,6 +4956,9 @@ def run_guide_refresh(reason="manual", progress=None, blocks=None,
     """
     global guide_refreshing
 
+    # The guide read outranks the hourly survey on tuner A: refused as busy, it would wait
+    # for its next slot, twelve hours on.
+    preempt_survey(LANE_DIGITAL)
     with lock:
         # A lock outranks the schedule: a recording running at 03:00 must not
         # lose its tuner to a guide sweep.
@@ -5064,6 +5093,196 @@ def _run_scheduled_refresh(reason):
               f"{guide['coverage_hours']}h ahead, "
               f"in {guide['elapsed_seconds']}s")
     return False
+
+
+# ---------------------------------------------------------------------------
+# The station survey (station_survey.py)
+#
+# Once an hour, a sweep of the band on a tuner nobody is using, written down and never
+# applied to the plan: how each station comes in here, and which distant ones come through
+# now and then. On by default on a second node (the host's survey setting).
+# ---------------------------------------------------------------------------
+SURVEY_ENABLED = HOST.value("survey") == "on"
+SURVEY_LOG = station_survey.SurveyLog(STATE_DIR / "survey")
+SURVEY_RF_CHANNELS = tuple(range(atsc_scan.FIRST_RF_CHANNEL, atsc_scan.LAST_RF_CHANNEL_IN_USE + 1))
+survey_status = {"running": False, "lane": None, "rf_channel": None, "reason": None,
+                 "last_started_at": None, "last_finished_at": None, "last_complete": None,
+                 "last_stopped": None, "last_skipped_at": None, "last_skip_reason": None,
+                 "next_at": None}
+# Set by POST /api/v1/survey/run: the worker sweeps now rather than at its slot.
+survey_wakeup = threading.Event()
+
+
+def survey_tuners(now):
+    """Each of this node's digital tuners as station_survey.choose_lane reads it."""
+    views = []
+    for lane in DIGITAL_TUNER_LANES:
+        state = feed_client.lane(lane)
+        held = active_lock(lane, now)
+        views.append({
+            "lane": lane, "primary": lane == LANE_DIGITAL, "unknown": bool(state.get("unknown")),
+            "locked": held["owner"] if held else None, "tuning": lane in tuning_lanes,
+            # A band scan or a guide read holds tuner A's front-end.
+            "busy": busy_reason() if lane == LANE_DIGITAL else None,
+            "running": bool(state.get("running")),
+            "fetched_at": state.get("fetched_at"), "started_at": state.get("started_at"),
+        })
+    return views
+
+
+def run_survey(reason="scheduled", rf_channels=SURVEY_RF_CHANNELS):
+    """Sweep ``rf_channels`` on a tuner nobody is using, and append what it heard to the
+    survey log (a partial sweep too, marked so).
+
+    Returns the RF channels it did not get to: all of them when no tuner was free
+    (survey_status says why), the rest when its tuner was asked for partway, none when it
+    finished."""
+    global survey_lane
+    remaining = list(rf_channels)
+    if not remaining:
+        return remaining
+    started = time.time()
+    with lock:
+        if survey_lane is not None:
+            return remaining
+        lane, why = station_survey.choose_lane(survey_tuners(started), started)
+        if lane is None:
+            survey_status.update(last_skipped_at=round(started), last_skip_reason=why)
+            print(f"Station survey ({reason}) waits: {why}", flush=True)
+            return remaining
+        survey_lane = lane
+        survey_abort.clear()
+        survey_status.update(running=True, lane=lane, reason=reason, rf_channel=None,
+                             last_started_at=round(started))
+        running = bool(feed_client.lane(lane).get("running"))
+        if running:
+            # Tuner A, which nobody is watching (a running tuner B is stopped by nobody but
+            # its idle timer): its stream stops for the sweep, and the always-on keeper, held
+            # off meanwhile (busy_reason), starts it again after.
+            feed_client.stop(lane)
+    device = FEED_CONFIG.lane(lane).device
+    channels, stopped = [], None
+    print(f"Station survey ({reason}): RF {remaining[0]}-{remaining[-1]} on {lane}", flush=True)
+    try:
+        if running:
+            # dvb_source closes its descriptors before stop returns; a rescan's settle.
+            time.sleep(0.2)
+        while remaining:
+            if survey_abort.is_set():
+                stopped = "its tuner was asked for"
+                break
+            if active_lock(lane):
+                stopped = f"{lane} was locked"
+                break
+            if shutting_down.is_set():
+                stopped = "control is stopping"
+                break
+            rf = remaining[0]
+            survey_status["rf_channel"] = rf
+            first = feed_client.scan_channel(device, rf, lock_timeout=station_survey.LOCK_TIMEOUT,
+                                             vct_timeout=station_survey.VCT_TIMEOUT, read_vct=True)
+            dwell = None
+            if first.get("locked") and not survey_abort.is_set():
+                dwell = feed_client.scan_channel(device, rf, lock_timeout=station_survey.LOCK_TIMEOUT,
+                                                 dwell=station_survey.DWELL_SECONDS, read_vct=False)
+            channels.append(station_survey.channel_record(first, dwell))
+            remaining.pop(0)
+    except Exception as error:   # noqa: BLE001 - the worker must not die
+        stopped = f"the feed failed: {error}"
+    finally:
+        # The release side's settle, as the guide read's: the keeper must not race the
+        # driver for tuner A's front-end. Not under ``lock``: a tune waiting in
+        # preempt_survey may hold it.
+        time.sleep(0.3)
+        survey_lane = None
+        survey_status.update(running=False, lane=None, rf_channel=None)
+        if lane == LANE_DIGITAL and ALWAYS_ON:
+            always_on_wakeup.set()
+    finished = time.time()
+    if channels:
+        record = station_survey.survey_record(FEED_CONFIG.node, MARKET, lane, started, finished,
+                                              channels, rf_channels, reason, stopped)
+        try:
+            SURVEY_LOG.append(record)
+        except OSError as error:
+            print(f"Station survey: could not save it: {error}", flush=True)
+    survey_status.update(last_finished_at=round(finished), last_complete=stopped is None,
+                         last_stopped=stopped)
+    print(f"Station survey ({reason}) on {lane}: {sum(c['locked'] for c in channels)} of "
+          f"{len(channels)} RF channels locked in {finished - started:.0f} s"
+          + (f"; stopped: {stopped}" if stopped else ""), flush=True)
+    return remaining
+
+
+def survey_worker():
+    """Sweep at station_survey.SLOT_MINUTE past every hour. While every tuner is busy, or
+    once its tuner was asked for, it tries again every RETRY_SECONDS from where it stopped,
+    until the next hour's slot takes over."""
+    if not SURVEY_ENABLED:
+        return
+    while not shutting_down.is_set():
+        slot = station_survey.next_slot(time.time())
+        survey_status["next_at"] = round(slot)
+        reason = "manual" if survey_wakeup.wait(timeout=max(1.0, slot - time.time())) else "scheduled"
+        survey_wakeup.clear()
+        remaining = list(SURVEY_RF_CHANNELS)
+        while remaining and not shutting_down.is_set():
+            try:
+                remaining = run_survey(reason, remaining)
+            except Exception as error:   # noqa: BLE001 - the worker must not die
+                print(f"Station survey error: {error!r}", flush=True)
+                break
+            if not remaining:
+                break
+            retry_at = time.time() + station_survey.RETRY_SECONDS
+            if retry_at >= station_survey.next_slot(time.time()) - 60:
+                break
+            survey_status["next_at"] = round(retry_at)
+            if survey_wakeup.wait(timeout=station_survey.RETRY_SECONDS):
+                survey_wakeup.clear()
+                reason, remaining = "manual", list(SURVEY_RF_CHANNELS)
+            else:
+                reason = "retry"
+
+
+def api_v1_survey(days=7.0, history=False):
+    """``GET /api/v1/survey?days=7&history=0|1``: each station this node's antenna heard in the
+    last ``days`` of hourly sweeps (station_survey.summarize), the latest sweep, and the
+    survey's status; with history, every sweep."""
+    days = max(1 / 24, min(400.0, float(days)))
+    surveys = SURVEY_LOG.read(time.time() - days * 86400)
+    setting = HOST.get("survey")
+    payload = {
+        "api_version": API_VERSION, "ok": True, "node": FEED_CONFIG.node, "market": MARKET,
+        "location": node_location(), "enabled": SURVEY_ENABLED,
+        "setting": {"value": setting.value, "source": setting.source},
+        "status": dict(survey_status), "days": round(days, 3),
+        "slot_minute": station_survey.SLOT_MINUTE, "rf_channels": list(SURVEY_RF_CHANNELS),
+        "surveys": len(surveys),
+        "first_at": surveys[0]["started_at"] if surveys else None,
+        "last_at": surveys[-1]["started_at"] if surveys else None,
+        "stations": station_survey.summarize(surveys, load_reception() or ()),
+        "latest": surveys[-1] if surveys else None,
+    }
+    if history:
+        payload["history"] = surveys
+    return payload, 200
+
+
+def api_v1_survey_run():
+    """``POST /api/v1/survey/run``: sweep now, if a tuner is free (202); 409 says why not."""
+    if survey_lane is not None:
+        return api_v1_error(f"A station survey is already running on {survey_lane}", 409, "busy")
+    now = time.time()
+    with lock:
+        lane, why = station_survey.choose_lane(survey_tuners(now), now)
+    if lane is None:
+        return api_v1_error(f"No tuner is free for a survey: {why}", 409, "busy")
+    if SURVEY_ENABLED:
+        survey_wakeup.set()
+    else:
+        threading.Thread(target=run_survey, args=("manual",), daemon=True).start()
+    return {"api_version": API_VERSION, "ok": True, "started": True, "lane": lane}, 202
 
 
 def run_yttv_guide_refresh(reason="manual"):
@@ -6342,6 +6561,8 @@ def perform_digital_tune(channel_id, quality="medium", token=None,
     primary = lane == LANE_DIGITAL
     if primary:
         preempt_guide_refresh()
+    # So does the hourly survey, on whichever tuner it sweeps.
+    preempt_survey(lane)
     # Only this box's own antenna's channels: another market's is its owner's to play.
     channel = own_channel(channel_id)
     if not channel:
@@ -6352,8 +6573,9 @@ def perform_digital_tune(channel_id, quality="medium", token=None,
         watching = bool(held) and lane_plays(lane, "id", channel_id)
         if held and not watching:
             return lock_refusal(held, "tune")
-        # A scan and a guide read use tuner A alone.
-        busy = busy_reason() if primary else None
+        # A scan and a guide read use tuner A alone; a survey that has not let go yet, its own.
+        busy = busy_reason() if primary else (
+            "Station survey in progress" if survey_lane == lane else None)
         if busy:
             return {"error": busy}, 409
         if override:
@@ -6492,6 +6714,8 @@ def perform_channel_scan(rf_channel, lock_timeout=2.0, dwell=0.0,
     lock_timeout = max(0.3, min(10.0, float(lock_timeout or 2.0)))
     dwell = max(0.0, min(30.0, float(dwell or 0.0)))
 
+    # Someone working the DX meter outranks the hourly survey on tuner A.
+    preempt_survey(LANE_DIGITAL)
     started = time.monotonic()
     with lock:
         held = lock_holder(LANE_DIGITAL)
@@ -6788,6 +7012,16 @@ class TVHandler(SimpleHTTPRequestHandler):
                         },
                         "note": "tune and measure one RF channel (DX)",
                     },
+                    "survey": {
+                        "method": "GET", "path": "/api/v1/survey",
+                        "query": {"days": "7", "history": "0 | 1"},
+                        "note": ("each station the hourly survey heard: how often it locked, "
+                                 "its SNR and signal, and what it was called"),
+                    },
+                    "survey_run": {
+                        "method": "POST", "path": "/api/v1/survey/run",
+                        "note": "sweep the band now on a tuner nobody is using",
+                    },
                     "rescan": {
                         "method": "GET",
                         "path": "/api/rescan/stream",
@@ -6989,6 +7223,17 @@ class TVHandler(SimpleHTTPRequestHandler):
 
         if path == "/api/v1/signal":
             payload, status = api_v1_signal()
+            self.send_json(payload, status=status)
+            return
+
+        if path == "/api/v1/survey":
+            query = parse_qs(parsed.query)
+            try:
+                days = float(query.get("days", ["7"])[0] or 7)
+            except ValueError:
+                payload, status = api_v1_error("days must be a number", 400)
+            else:
+                payload, status = api_v1_survey(days, history=query.get("history", ["0"])[0] == "1")
             self.send_json(payload, status=status)
             return
 
@@ -7332,6 +7577,11 @@ class TVHandler(SimpleHTTPRequestHandler):
             self.send_json(payload, status=status)
             return
 
+        if parsed.path == "/api/v1/survey/run":
+            payload, status = api_v1_survey_run()
+            self.send_json(payload, status=status)
+            return
+
         if parsed.path == "/api/v1/scan/channel":
             try:
                 body = self.read_json_body()
@@ -7501,6 +7751,7 @@ class TVHandler(SimpleHTTPRequestHandler):
         )
         if not held:
             preempt_guide_refresh()
+            preempt_survey(LANE_DIGITAL)
 
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
@@ -8230,6 +8481,7 @@ def main():
         threading.Thread(target=always_on_worker, daemon=True).start()
         threading.Thread(target=signal_health_worker, daemon=True).start()
         threading.Thread(target=guide_worker, daemon=True).start()
+        threading.Thread(target=survey_worker, daemon=True).start()
         threading.Thread(target=yttv_guide_worker, daemon=True).start()
         threading.Thread(target=ota_guide_worker, daemon=True).start()
         threading.Thread(target=recording_worker, daemon=True).start()

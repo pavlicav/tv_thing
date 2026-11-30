@@ -67,6 +67,7 @@ Exactly one writer process per file.
 | `recordings.json`, `tuner_locks.json`, `playback_state.json` (always-on intent), `channels.json` (scan results), `epg.json`, `yttv_epg.json`, `lineup_state.json`, `roku_state/` | control |
 | `state/reception.json` (this node's antenna: RF channels and the TSID heard on each) | control |
 | `state/signal_health.json` (this node's antenna: the signal grade of each RF channel it has played) | control |
+| `state/survey/<YYYY-MM>.jsonl` (this node's antenna: the hourly station survey's sweeps, appended) | control |
 | `state/channels.json` (a box outside the home market: its own market's plan, from its scans), `state/peer_plan.json` (the peer's plan as last read) | control |
 | `state/feed/recordings-journal.jsonl` (git-ignored; one place for both builds, so a rollback reads it), lane playlists and segments in `streams/` | feed |
 

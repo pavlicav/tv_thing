@@ -169,6 +169,13 @@ SETTINGS = (
             "Twice a day, the antenna's listings for this market from Gracenote's over-the-air "
             "grid (ota_listings.json names each market's ZIP code), continuing each channel past "
             "the twelve hours the broadcast's own guide carries. Auto: on."),
+    Setting("survey", "Hourly station survey", "TV_THING_SURVEY", ("auto", "on", "off"), ("control",),
+            "Once an hour, a sweep of RF 2-36 on a tuner nobody is watching or has locked, that "
+            "writes down each station's lock, signal and SNR (state/survey/, GET /api/v1/survey) "
+            "and never changes the plan: how steady each station is here, and which distant ones "
+            "come through now and then. It gives its tuner back to anyone who asks, and waits "
+            "while every tuner is busy. Auto: on on a second node, off on the primary, whose "
+            "tuner A VizelVision airs from."),
     Setting("digital_adapter", "Digital tuner", "TV_THING_DIGITAL_ADAPTER", (), ("feed", "control"),
             "The DVB adapter (/dev/dvb/adapterN) the digital lane, the scan, the DX meter and the "
             "guide read use. Auto: feed.json's, or else the first one this host has."),
@@ -465,6 +472,16 @@ class Host:
         if value == "off":
             return Resolved("off", source, "set")
         return Resolved("on", source or "auto", "reads the market's listings from the web")
+
+    def _resolve_survey(self):
+        value, source = self._given("survey")
+        if source == "environment":
+            value = {"0": "off", "1": "on"}.get(value.strip(), value.strip().lower())
+        if value in ("on", "off"):
+            return Resolved(value, source, "set")
+        if self.primary:
+            return Resolved("off", "auto", "the primary's tuner A is VizelVision's")
+        return Resolved("on", "auto", "a second node's antenna")
 
     def _resolve_digital_adapter(self):
         value, source = self._given("digital_adapter")

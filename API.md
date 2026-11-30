@@ -327,6 +327,42 @@ watch along with it, and a tune for its channel starts a fresh encode (`stream_r
 false) instead of handing it out. VizelVision's master refuses any feed whose tracks are
 more than 1 s apart.
 
+#### The station survey
+
+Once an hour, at 20 past, a box with the `survey` setting on (Config; auto: on on a second
+node, off on the primary) sweeps RF 2-36 on a tuner nobody is using and writes down what it
+heard (`station_survey.py`), in `state/survey/<YYYY-MM>.jsonl`, one line per sweep. The plan
+and the reception never change because of it: it is data on how steady each station is here,
+and on the distant ones that come through now and then.
+
+It takes tuner B while it is stopped, else a running tuner no player has fetched a segment of
+for two minutes; never a locked one. Taking tuner A stops its always-on stream for the sweep
+(two to three minutes; `busy_reason` says "Station survey in progress"), and the keeper starts
+it again after. A tuner under survey reads `surveying: true` in `/api/v1/tuners`, still
+`available`, and the pool takes it only when no other tuner can play the channel. A tune, a
+lock, a recording, a band scan, the DX meter and the guide read each take the tuner back: the
+survey stops before its next RF channel (a few seconds at most). With every tuner watched or
+locked, or once its tuner was taken back, it tries again every ten minutes from the RF channel
+it stopped at, until the next hour's sweep.
+
+Each RF channel that locks is tuned twice: once for its VCT (names, numbers, TSID), then for
+4 s of samples. A sweep's line: `{node, market, lane, reason, started_at, elapsed_seconds,
+planned, complete, stopped, channels}`, each channel `{rf, locked, tsid, lock_ratio (the
+share of the 4 s that held lock), signal_percent and snr_db ({min, max, mean}),
+uncorrected_blocks (null where the driver has no counter), names [{number, name}]}`, or, not
+locked, `{rf, locked: false, signal_percent?, snr_db?}`.
+
+* `GET /api/v1/survey?days=7&history=0|1`: `{enabled, setting, status (running, lane,
+  rf_channel, last_started_at, last_finished_at, last_complete, last_stopped, last_skipped_at,
+  last_skip_reason, next_at), surveys, first_at, last_at, latest, stations}`, with every
+  sweep in `history` when asked. `stations`: each RF channel that locked at least once in the
+  window, best first: `{rf, scanned, locked, lock_share, steady_share (of its locks, the
+  share that held for the whole 4 s), tsid, names, first_locked_at, last_locked_at, snr_db,
+  signal_percent, in_plan}` (`in_plan`: the last rescan kept it; one that is not is a DX catch
+  the plan lacks). SNR is each box's own driver's scale.
+* `POST /api/v1/survey/run`: sweep now, 202 `{started, lane}`, or 409 saying why no tuner is
+  free (also on a box with the setting off, for a one-off).
+
 Each box has a `location` (Config, or the Inputs page's Set location): a short name for where
 it is, read on every use, so it waits for no restart. It is in `/api/v1/inputs`, in
 `/api/v1/tuners` (top level and on each tuner) and in `peer.location`. `POST

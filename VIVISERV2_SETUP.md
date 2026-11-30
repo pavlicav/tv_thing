@@ -54,6 +54,7 @@ Here that gives:
 | Peer's address | `100.68.34.34` | auto: a second node pools with its primary (section 4) |
 | Second digital tuner | adapter 1 (`digital-b`) | auto: the first DVB adapter besides the digital tuner's |
 | Location | (unset) | the Inputs page's Set location; read on every use, no restart |
+| Hourly station survey | on | auto: a second node (`station_survey.py`; off on the primary) |
 | Market | `lansing` (since 2026-11-21) | auto: its last scan heard none of DC's stations and Lansing's and Flint's call signs (`networks.json`); a rescan finds it again |
 
 So the tracked `feed.json` and `roku.json` are used as they are: nothing host-specific is in

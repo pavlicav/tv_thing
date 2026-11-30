@@ -103,10 +103,13 @@ def choose(tuners, channel):
                      # The available one first: a watcher along of a locked tuner gets the
                      # holder's quality, which an unlocked one need not impose.
                      key=lambda tuner: (rank(tuner, channel), not tuner.get("available"), not tuner.get("local")))
+    # A tuner the hourly survey sweeps (server.run_survey) is free, but taken only when no other
+    # is: a tune of it waits for the survey to let go.
     free = sorted((tuner for tuner in able if tuner.get("available") and tuner not in playing),
-                  key=lambda tuner: (bool(tuner.get("failing")), rank(tuner, channel), not tuner.get("local"),
+                  key=lambda tuner: (bool(tuner.get("failing")), bool(tuner.get("surveying")),
+                                     rank(tuner, channel), not tuner.get("local"),
                                      bool((tuner.get("stream") or {}).get("active"))))
-    if playing and not (free and not free[0].get("failing")
+    if playing and not (free and not free[0].get("failing") and not free[0].get("surveying")
                         and rank(free[0], channel) < rank(playing[0], channel)):
         return playing[0], "playing"
     if free:
