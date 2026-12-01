@@ -280,8 +280,76 @@ def test_away_the_dial_has_the_primarys_channels_and_this_boxs_own(lansing):
 
 def test_away_this_boxs_tuners_play_only_its_own_markets_channels(lansing):
     assert server.own_channel("lansing/wlns_6_1")["id"] == "lansing/wlns_6_1"
-    assert server.own_channel("wlns_6_1")["id"] == "wlns_6_1"
+    # Asked for by its own plan's id (a VCR timer set on this box), it comes back in the dial's
+    # form all the same, so its lane plays what the dial asks for.
+    assert server.own_channel("wlns_6_1")["id"] == "lansing/wlns_6_1"
     assert server.own_channel("wrc_hd_4_1") is None
+
+
+def test_away_both_forms_of_an_id_are_one_channel_and_at_home_they_are_not(lansing, monkeypatch):
+    assert server.dial_id("wlns_6_1") == server.dial_id("lansing/wlns_6_1") == "lansing/wlns_6_1"
+    assert server.same_channel_id("wlns_6_1", "lansing/wlns_6_1")
+    assert not server.same_channel_id("wlns_6_1", "lansing/wrc_hd_4_1")
+    assert not server.same_channel_id(None, "lansing/wlns_6_1")
+    monkeypatch.setattr(server, "MARKET", "dc")
+    assert server.dial_id("wrc_hd_4_1") == "wrc_hd_4_1"
+    assert not server.same_channel_id("wrc_hd_4_1", "dc/wrc_hd_4_1")
+
+
+class LockedLane:
+    """Tuner A as viviserv2's feed had it on 2026-11-30: the VCR taping WNEM, tuned by its own
+    plan's id."""
+
+    def __init__(self, channel_id):
+        self.state = {**server.new_lane_state(), "running": True, "alive": True, "ready": True,
+                      "unknown": False, "stream_id": "g7", "health": {"ok": True}, "error": None,
+                      "taps": [18500], "fetched_at": None, "lifecycle": "running", "navigating": False,
+                      "selection": {"id": channel_id, "rf_channel": 36, "name": "WLNS"}}
+        self.tuned = []
+
+    def lane(self, lane):
+        return dict(self.state)
+
+    def tune_digital(self, channel, quality, taps=(), lane="digital"):
+        self.tuned.append(channel["id"])
+        return True, None, False
+
+
+VCR_LOCK = {"lane": "digital", "owner": "VCR", "token": "t", "acquired_at": 1.0, "expires_at": 9e9}
+
+
+def test_away_a_viewer_joins_the_vcrs_locked_tuner_tuned_by_the_plans_own_id(lansing, monkeypatch):
+    feed = LockedLane("wlns_6_1")
+    monkeypatch.setattr(server, "feed_client", feed)
+    monkeypatch.setattr(server, "lock_holder", lambda lane, token=None, override=False, now=None:
+                        None if token == "t" else VCR_LOCK)
+    monkeypatch.setattr(server, "lane_payload", lambda lane: {"lane": lane})
+    monkeypatch.setattr(server, "lane_tune_response", lambda result, status, lane: (result, status))
+    result, status = server.perform_digital_tune("lansing/wlns_6_1", "low")
+    assert status == 200 and feed.tuned == [], (result, status)
+    # The pool, here and on the peer, sees the dial's id on the tuner, and watches along.
+    monkeypatch.setattr(server, "active_lock", lambda lane, now=None: VCR_LOCK if lane == "digital" else None)
+    monkeypatch.setattr(server, "load_reception", lambda: [36])
+    monkeypatch.setattr(server, "load_tsids", lambda: {36: 1234})
+    monkeypatch.setattr(server, "_lane_payload", lambda lane: {
+        "name": "Digital TV", "selection": feed.state["selection"], "quality": "medium",
+        "stream": {"id": "g7", "state": "ready", "active": True, "ready": True, "error": None,
+                   "playlist_path": "/stream/digital.m3u8", "playback": [], "revision": 3}})
+    [tuner] = [t for t in server.local_tuners() if t["lane"] == "digital"]
+    assert tuner["selection"]["id"] == "lansing/wlns_6_1"
+    channel = server.dial_channel("lansing/wlns_6_1")
+    assert tuner_pool.choose([tuner], channel) == (tuner, "playing")
+
+
+def test_away_the_vcr_keeps_its_recording_whichever_form_its_tuner_reads(lansing, monkeypatch):
+    """The watchdog ends a recording whose tuner moved to another channel; the same channel in
+    the other form is not another channel (a recording running when this shipped was tuned by
+    the plan's id, and is adopted with the timer's)."""
+    for timer_id, tuned in (("wlns_6_1", "wlns_6_1"), ("wlns_6_1", "lansing/wlns_6_1"),
+                            ("lansing/wlns_6_1", "wlns_6_1")):
+        assert server.same_channel_id(tuned, timer_id)
+    monkeypatch.setattr(server, "active_recording", {"tap_port": 18500, "channel_id": "wlns_6_1"})
+    assert server.recording_tap_ports(server.own_channel("wlns_6_1")) == [18500]
 
 
 def test_away_a_scan_saves_this_boxs_own_plan_not_the_tracked_one(lansing):

@@ -1044,7 +1044,10 @@ def local_tuners():
                 "lane": lane, "kind": "digital",
                 "name": payload["name"], "local": True, "reachable": not unknown,
                 "state": "unknown" if unknown else stream["state"],
-                "selection": payload["selection"], "quality": payload["quality"],
+                # In the dial's form (dial_id): the pool, here and on the peer, matches it
+                # against the dial's ids, whatever form the tune that set it used.
+                "selection": dict(payload["selection"], id=dial_id(payload["selection"].get("id")))
+                if payload["selection"] else None, "quality": payload["quality"],
                 # A scan sweeps tuner A alone.
                 "lock": lock_view(held), "scanning": bool(scanning) and lane == LANE_DIGITAL,
                 # Free for a change: known, unlocked and not sweeping the band.
@@ -1513,17 +1516,34 @@ def dial_channel(channel_id):
     return next((row for _, _, row in antenna_dial() if row["id"] == channel_id), None)
 
 
+def dial_id(channel_id):
+    """``channel_id`` as the dial has it. Outside the home market this box's own plan says
+    ``wnem_hd_5_1`` and the dial ``lansing/wnem_hd_5_1``, one channel; at home, as it is."""
+    if not isinstance(channel_id, str) or not away():
+        return channel_id
+    prefix = f"{MARKET}/"
+    return channel_id if channel_id.startswith(prefix) else prefix + channel_id
+
+
+def same_channel_id(a, b):
+    """Whether two channel ids name one channel, in either form (dial_id). On viviserv2,
+    2026-11-30, the VCR taped WNEM as ``wnem_hd_5_1`` from the box's own plan, a viewer asked
+    for ``lansing/wnem_hd_5_1`` from the dial, and the pool, matching them as strings, called
+    the locked tuner busy with something else and refused the viewer."""
+    return a == b or (a is not None and b is not None and dial_id(a) == dial_id(b))
+
+
 def own_channel(channel_id):
     """This box's own plan row for ``channel_id``, which its own tuners can play, or None.
     Outside the home market its channels' ids on the dial are ``<market>/<id>``: the row
-    comes back with that id, which its lane then plays."""
+    comes back with that id, whichever form was asked for, and its lane then plays it."""
     channels = load_channels()
     found = next((item for item in channels if item["id"] == channel_id), None)
     prefix = f"{MARKET}/"
     if found is None and away() and isinstance(channel_id, str) and channel_id.startswith(prefix):
         found = next((item for item in channels if item["id"] == channel_id[len(prefix):]), None)
-        if found is not None:
-            found = dict(found, id=channel_id)
+    if found is not None and away():
+        found = dict(found, id=dial_id(found["id"]))
     return found
 
 
@@ -3509,7 +3529,7 @@ def recording_tap_ports(channel):
     """Tap ports a digital source for ``channel`` must feed right now."""
     current = active_recording
     if current and current["tap_port"] and channel \
-            and current["channel_id"] == channel.get("id"):
+            and same_channel_id(current["channel_id"], channel.get("id")):
         return [current["tap_port"]]
     return []
 
@@ -4062,7 +4082,8 @@ def _start_recorder_process(timer):
         return payload["error"]["message"]
     token = payload["token"]
 
-    channel = _channel_by(channel_id=timer["channel_id"])
+    # The id the dial and its lane use (own_channel), whichever form the timer was set with.
+    channel = own_channel(timer["channel_id"])
     if channel is None:
         release_tuner_lock({"lane": LANE_DIGITAL, "token": token})
         return "that channel is no longer in the channel list"
@@ -4088,7 +4109,7 @@ def _start_recorder_process(timer):
         # the retune. On the same channel, reusing the port is what lets
         # back-to-back timers continue without a retune.
         digital = feed_client.lane(LANE_DIGITAL)
-        same_channel = (digital["selection"] or {}).get("id") == channel["id"]
+        same_channel = same_channel_id((digital["selection"] or {}).get("id"), channel["id"])
         busy_taps = () if same_channel else tuple(digital["taps"])
         try:
             recorder_id, tap_port = feed_client.start_recorder(
@@ -4329,7 +4350,7 @@ def _tend_live_copy(current):
     generation = state["stream_id"]
     with lock:
         on_target = roku_on_target(current["target"]) if lane == LANE_ROKU \
-            else (state["selection"] or {}).get("id") == current["channel_id"]
+            else same_channel_id((state["selection"] or {}).get("id"), current["channel_id"])
     ready = generation is not None and on_target and state["ready"]
     if current["recorder"] is not None:
         if generation == current["generation"]:
@@ -4700,7 +4721,7 @@ def _check_active_recording(now):
     if now >= timer["end"]:
         return _end_active_recording("done", None)
     if held is None or held.get("token") != current["token"] \
-            or tuned not in (None, current["channel_id"]):
+            or not (tuned is None or same_channel_id(tuned, current["channel_id"])):
         owner = held["owner"] if held else "someone"
         return _end_active_recording(
             "partial", f"the tuner was taken over by {owner}")
@@ -6541,7 +6562,8 @@ def lane_plays(lane, key, value):
     return (state["running"]
             and state["stream_id"] is not None
             and not state.get("error")
-            and (state["selection"] or {}).get(key) == value
+            and ((state["selection"] or {}).get(key) == value
+                 or (key == "id" and same_channel_id((state["selection"] or {}).get("id"), value)))
             and (state["health"] or {}).get("ok", True)
             # Sound and picture apart (av_skew.py): a fresh encode, not this one.
             and not av_skews.skewed(lane, state["stream_id"]))
