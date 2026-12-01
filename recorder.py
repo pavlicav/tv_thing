@@ -465,13 +465,27 @@ def list_library(directory):
     return entries
 
 
+def valid_library_name(name):
+    """Whether ``name`` is a plain library filename (no path, no dotfile, .mp4 or .ts)."""
+    name = str(name or "")
+    return bool(name and "/" not in name and "\\" not in name and not name.startswith(".")
+                and Path(name).suffix.lower() in LIBRARY_EXTENSIONS)
+
+
+def upload_part(directory, name):
+    """Where an uploaded recording is staged before its atomic rename into ``directory``.
+
+    Starts with a dot and ends with ``.part`` so MiniDLNA, ``list_library`` and the ad
+    stripper all ignore it until the upload is complete and verified.
+    """
+    return directory / f".{name}.upload{PART_SUFFIX}"
+
+
 def library_file(directory, name):
     """Resolve a client-supplied library name, refusing anything else."""
-    name = str(name or "")
-    if (not name or "/" in name or "\\" in name or name.startswith(".")
-            or Path(name).suffix.lower() not in LIBRARY_EXTENSIONS):
+    if not valid_library_name(name):
         return None
-    path = directory / name
+    path = directory / str(name)
     return path if path.is_file() else None
 
 

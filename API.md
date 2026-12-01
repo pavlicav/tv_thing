@@ -701,8 +701,17 @@ by side.
   airing of that title. POST `api/v1/recordings/rules/delete` `{"id"}`.
 * GET `api/v1/recordings/file?name=` streams one library file to play in a
   browser; byte ranges are honoured for seeking. Add `&download=1` to save
-  it instead (`Content-Disposition: attachment`).
-* POST `api/v1/recordings/erase` `{"name"}` deletes one library file.
+  it instead (`Content-Disposition: attachment`). On a second node, files
+  already archived on the primary are proxied from there (pass `&local=1` to
+  read this node's local staging folder only).
+* POST `api/v1/recordings/erase` `{"name"}` deletes one library file (on a
+  second node, also forwards to the primary unless `"local_only": true`).
+* GET/POST `api/v1/recordings/upload`: resumable, SHA-256-verified chunked
+  upload used by a second node (with `primary_host` set) to archive each
+  finished recording into the primary's library folder before removing its
+  local staging copy. POST `api/v1/recordings/upload/abort` `{"name"}`
+  discards a partial upload. Pass `?local=1` to GET `api/v1/recordings` to
+  read only this node's local folder.
 
 `api/v1/status` carries `recording`: the active timer (digital first), or
 null.

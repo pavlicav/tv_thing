@@ -48,6 +48,7 @@ import ota_epg
 import peers
 import signal_health
 import recorder
+import recordings_sync
 import roku_lane
 import station_listings
 import station_survey
@@ -3414,6 +3415,8 @@ def roku_calibrate(body):
 # ---------------------------------------------------------------------------
 RECORDINGS_DIR = recorder.RECORDINGS_DIR
 RECORDINGS_FILE = STREAMS_DIR / "recordings.json"
+RECORDING_UPLOAD_CHUNK_MAX = 16 * 1024 * 1024
+_recording_upload_lock = threading.Lock()
 RECORDING_OWNER = "VCR"
 RECORD_TAP_PORT_BASE = int(os.environ.get(
     "TV_THING_RECORD_TAP_PORT", str(TV_UDP_PORT + 64)
@@ -3472,6 +3475,52 @@ roku_recording = None           # ...and the Roku lane's, which can run alongsid
 recording_wakeup = threading.Event()
 _recording_retry_at = {}        # timer id -> monotonic time of next attempt
 _rules_expanded_for = None      # guide generated_at the rules last saw
+
+
+def _primary_recordings_url():
+    """The primary node's front door where a second node archives recordings and reads the
+    shared library, or None to keep recordings on this host alone.
+
+    A staged run that sets TV_THING_RECORDINGS_DIR or TV_THING_PEER_HOST=off never sends
+    recordings to the production primary.
+    """
+    if HOST.primary:
+        return None
+    if HOST.get("recordings_dir").source == "environment":
+        return None
+    if HOST.get("peer_host").source == "environment" and not HOST.value("peer_host"):
+        return None
+    return HOST.primary_url(8080)
+
+
+def _on_recording_uploaded(local_name, stored_name, _size):
+    """If the primary renamed a file on collision, keep the timer's filename in step."""
+    if stored_name == local_name:
+        return
+    with lock:
+        state = recording_state()
+        changed = False
+        for timer in state["timers"]:
+            if timer.get("file") == local_name:
+                timer["file"] = stored_name
+                changed = True
+            files = timer.get("files")
+            if isinstance(files, list) and local_name in files:
+                timer["files"] = [stored_name if f == local_name else f for f in files]
+                changed = True
+        if changed:
+            save_recording_schedule()
+
+
+PRIMARY_RECORDINGS_URL = _primary_recordings_url()
+primary_library = (
+    recordings_sync.PrimaryLibrary(
+        PRIMARY_RECORDINGS_URL,
+        lambda: RECORDINGS_DIR,
+        on_uploaded=_on_recording_uploaded,
+    )
+    if PRIMARY_RECORDINGS_URL else None
+)
 
 
 def load_recording_schedule():
@@ -3681,7 +3730,7 @@ def recording_inputs():
     return inputs
 
 
-def recordings_payload():
+def recordings_payload(local=False):
     now = time.time()
     with lock:
         state = recording_state()
@@ -3689,6 +3738,14 @@ def recordings_payload():
         rules = [dict(rule) for rule in state["rules"]]
         active_ids = [current["timer_id"] for current in running_recordings()]
     running = [timer for timer in timers if timer["id"] in active_ids]
+    local_library = recorder.list_library(RECORDINGS_DIR)
+    local_storage = recording_storage_status()
+    if not local and primary_library is not None:
+        library = primary_library.merged_library(local_library)
+        storage = primary_library.merged_storage(local_storage, pending_count=len(local_library))
+    else:
+        library = local_library
+        storage = local_storage
     return {
         "api_version": API_VERSION,
         "now": int(now),
@@ -3705,8 +3762,8 @@ def recordings_payload():
             reverse=True,
         ),
         "rules": rules,
-        "library": recorder.list_library(RECORDINGS_DIR),
-        "storage": recording_storage_status(),
+        "library": library,
+        "storage": storage,
         "encoding": {
             "video": f"H.264 (x264 {recorder.VIDEO_PRESET}, CRF "
                      f"{recorder.VIDEO_CRF}, up to {recorder.VIDEO_MAX_HEIGHT}p)",
@@ -4021,19 +4078,219 @@ def delete_recording_rule(body):
     return {"api_version": API_VERSION, "ok": True, "rule": rule}, 200
 
 
+_CHUNK_WRITER_CODE = (
+    "import os, sys\n"
+    "path, offset = sys.argv[1], int(sys.argv[2])\n"
+    "fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)\n"
+    "try:\n"
+    "    if offset == 0:\n"
+    "        os.ftruncate(fd, 0)\n"
+    "    os.lseek(fd, offset, os.SEEK_SET)\n"
+    "    data = sys.stdin.buffer.read()\n"
+    "    view = memoryview(data)\n"
+    "    written = 0\n"
+    "    while written < len(view):\n"
+    "        written += os.write(fd, view[written:])\n"
+    "finally:\n"
+    "    os.close(fd)\n"
+)
+
+
+def _write_upload_chunk(part, offset, data):
+    """Write ``data`` into ``part`` at ``offset`` without breaching the parent's LimitFSIZE.
+
+    The unit sets LimitFSIZE=16M:16G; writing past the 16 MB soft cap runs in a short-lived
+    child with _recorder_preexec, keeping the control process's own soft cap untouched.
+    """
+    soft, _hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    if soft == resource.RLIM_INFINITY or offset + len(data) < soft:
+        fd = os.open(str(part), os.O_WRONLY | os.O_CREAT, 0o644)
+        try:
+            if offset == 0:
+                os.ftruncate(fd, 0)
+            os.lseek(fd, offset, os.SEEK_SET)
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+        finally:
+            os.close(fd)
+        return
+    result = subprocess.run(
+        [sys.executable, "-c", _CHUNK_WRITER_CODE, str(part), str(offset)],
+        input=data, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        timeout=120, preexec_fn=_recorder_preexec,
+    )
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", "replace").strip()[-300:]
+        raise OSError(f"chunk writer exited {result.returncode}: {detail}")
+
+
+def recording_upload_status(query):
+    """How many bytes of ``name`` are staged for upload, or whether it is already filed."""
+    name = (query.get("name") or [""])[0]
+    if not recorder.valid_library_name(name):
+        return api_v1_error("invalid recording filename", 400, "invalid_name")
+    sha256 = (query.get("sha256") or [""])[0].strip().lower()
+    total_raw = (query.get("total") or [""])[0]
+    existing = RECORDINGS_DIR / name
+    if sha256 and existing.is_file():
+        try:
+            existing_size = existing.stat().st_size
+            if (not total_raw or int(total_raw) == existing_size) \
+                    and recordings_sync.file_sha256(existing) == sha256:
+                return {"api_version": API_VERSION, "ok": True, "name": name,
+                        "offset": existing_size, "complete": True}, 200
+        except (OSError, ValueError):
+            pass
+    part = recorder.upload_part(RECORDINGS_DIR, name)
+    try:
+        offset = part.stat().st_size if part.is_file() else 0
+    except OSError:
+        offset = 0
+    return {"api_version": API_VERSION, "ok": True, "name": name,
+            "offset": offset, "complete": False}, 200
+
+
+def receive_recording_upload(query, data):
+    """Accept one resumable chunk of an uploaded recording and atomically file it on finish."""
+    name = (query.get("name") or [""])[0]
+    if not recorder.valid_library_name(name):
+        return api_v1_error("invalid recording filename", 400, "invalid_name")
+    try:
+        offset = int((query.get("offset") or ["0"])[0])
+        total = int((query.get("total") or ["0"])[0])
+    except ValueError:
+        return api_v1_error("offset and total must be integers", 400, "invalid_upload")
+    if offset < 0 or total <= 0 or offset > total or offset + len(data) > total:
+        return api_v1_error("invalid offset or total size", 400, "invalid_upload")
+    if total > RECORDING_MAX_BYTES:
+        return api_v1_error("recording exceeds maximum allowed size", 413, "file_too_large")
+    limit = file_size_limit()
+    if limit is not None and total > limit:
+        return api_v1_error("recording exceeds this service's LimitFSIZE", 413, "file_too_large")
+    sha256 = (query.get("sha256") or [""])[0].strip().lower()
+    if sha256 and not re.fullmatch(r"[0-9a-f]{64}", sha256):
+        return api_v1_error("sha256 must be 64 hex characters", 400, "invalid_upload")
+    mtime = None
+    if (query.get("mtime") or [""])[0]:
+        try:
+            mtime = int(float(query["mtime"][0]))
+            if mtime <= 0:
+                mtime = None
+        except ValueError:
+            mtime = None
+    final = (query.get("final") or [""])[0].lower() in ("1", "true", "yes")
+    if not final and offset + len(data) == total and "final" not in query:
+        final = True
+
+    storage = recording_storage_status()
+    if any(p["code"] in ("missing_dir", "not_writable") for p in storage["problems"]):
+        return api_v1_error(storage["problems"][0]["message"], 503, "storage_unavailable")
+    if storage["free_bytes"] is not None \
+            and storage["free_bytes"] - max(0, total - offset) < RECORDING_STOP_FREE_BYTES:
+        return api_v1_error("not enough free space in the recordings folder", 507,
+                            "insufficient_storage")
+
+    part = recorder.upload_part(RECORDINGS_DIR, name)
+    with _recording_upload_lock:
+        try:
+            current_size = part.stat().st_size if part.is_file() else 0
+        except OSError:
+            current_size = 0
+        if offset != 0 and current_size != offset:
+            return api_v1_error(
+                f"expected offset {current_size}, got {offset}",
+                409, "offset_mismatch", extra={"offset": current_size},
+            )
+        if data or offset == 0:
+            try:
+                _write_upload_chunk(part, offset, data)
+            except OSError as error:
+                return api_v1_error(f"could not write upload chunk: {error}", 500, "write_failed")
+        new_offset = offset + len(data)
+        if not final:
+            return {"api_version": API_VERSION, "ok": True, "name": name,
+                    "offset": new_offset, "complete": False}, 200
+        try:
+            actual_size = part.stat().st_size
+        except OSError as error:
+            return api_v1_error(f"uploaded file missing: {error}", 500, "write_failed")
+        if actual_size != total:
+            return api_v1_error(
+                f"uploaded size {actual_size} does not match expected {total}",
+                400, "size_mismatch", extra={"offset": actual_size},
+            )
+        if sha256:
+            try:
+                actual_hash = recordings_sync.file_sha256(part)
+            except OSError as error:
+                return api_v1_error(f"could not verify upload: {error}", 500, "write_failed")
+            if actual_hash != sha256:
+                part.unlink(missing_ok=True)
+                return api_v1_error("upload checksum mismatch", 400, "checksum_mismatch")
+        target = RECORDINGS_DIR / name
+        if target.exists():
+            if sha256:
+                try:
+                    if target.stat().st_size == total and recordings_sync.file_sha256(target) == sha256:
+                        part.unlink(missing_ok=True)
+                        return {"api_version": API_VERSION, "ok": True, "name": target.name,
+                                "bytes": total, "complete": True, "duplicate": True}, 200
+                except OSError:
+                    pass
+            try:
+                stem = recorder.unique_stem(RECORDINGS_DIR, Path(name).stem)
+                target = stem.with_name(stem.name + Path(name).suffix.lower())
+            except OSError as error:
+                part.unlink(missing_ok=True)
+                return api_v1_error(str(error), 500, "write_failed")
+        if mtime is not None:
+            with contextlib.suppress(OSError):
+                os.utime(part, (mtime, mtime))
+        try:
+            os.replace(part, target)
+        except OSError as error:
+            part.unlink(missing_ok=True)
+            return api_v1_error(f"could not file upload: {error}", 500, "write_failed")
+    print(f"VCR: received recording {target.name} ({total} bytes)")
+    return {"api_version": API_VERSION, "ok": True, "name": target.name,
+            "bytes": total, "complete": True}, 201
+
+
+def abort_recording_upload(body):
+    """Discard any staged partial upload for ``name``."""
+    name = (body or {}).get("name") if isinstance(body, dict) else None
+    if not recorder.valid_library_name(name):
+        return api_v1_error("invalid recording filename", 400, "invalid_name")
+    part = recorder.upload_part(RECORDINGS_DIR, name)
+    with _recording_upload_lock:
+        part.unlink(missing_ok=True)
+    return {"api_version": API_VERSION, "ok": True, "name": name}, 200
+
+
 def erase_recording(body):
     """Delete one finished file from the library."""
     name = (body or {}).get("name") if isinstance(body, dict) else None
+    local_only = bool((body or {}).get("local_only")) if isinstance(body, dict) else False
     path = recorder.library_file(RECORDINGS_DIR, name)
-    if path is None:
-        return api_v1_error("no such recording in the library", 404,
-                            "unknown_recording")
-    try:
-        path.unlink()
-    except OSError as error:
-        return api_v1_error(f"could not erase: {error}", 500, "erase_failed")
-    print(f"Erased recording {path.name}")
-    return {"api_version": API_VERSION, "ok": True, "erased": path.name}, 200
+    if path is not None:
+        if primary_library is not None:
+            primary_library.cancel_upload(path.name)
+        try:
+            path.unlink()
+        except OSError as error:
+            return api_v1_error(f"could not erase: {error}", 500, "erase_failed")
+        print(f"Erased recording {path.name}")
+        if not local_only and primary_library is not None:
+            # If the upload had just finished before the local copy was unlinked, erase it
+            # from the primary too; 404 simply means it had not landed there yet.
+            primary_library.erase_remote(path.name)
+        return {"api_version": API_VERSION, "ok": True, "erased": path.name}, 200
+    if not local_only and primary_library is not None and recorder.valid_library_name(name):
+        return primary_library.erase_remote(name)
+    return api_v1_error("no such recording in the library", 404,
+                        "unknown_recording")
 
 
 def recording_search_payload(query):
@@ -4587,6 +4844,8 @@ def _finish_timer(timer_id, parts, status, note, stem=None):
             save_recording_schedule()
         for path in paths:
             print(f"VCR: {path.name} is in the library")
+        if paths and primary_library is not None:
+            primary_library.notify_upload()
 
     threading.Thread(target=run, daemon=True).start()
 
@@ -7187,6 +7446,12 @@ class TVHandler(SimpleHTTPRequestHandler):
                         "path": "/api/v1/recordings/erase",
                         "body": {"name": "<library file name>"},
                     },
+                    "recordings_upload": {
+                        "method": "GET | POST",
+                        "path": "/api/v1/recordings/upload",
+                        "query": {"name": "<library file name>", "offset": "0", "total": "<bytes>"},
+                        "note": "resumable chunked archive upload from a second node",
+                    },
                     "tune": {
                         "method": "POST",
                         "path": "/api/v1/tune",
@@ -7480,7 +7745,8 @@ class TVHandler(SimpleHTTPRequestHandler):
             return
 
         if path == "/api/v1/recordings":
-            self.send_json(recordings_payload())
+            local = parse_qs(parsed.query).get("local", ["0"])[0] not in ("", "0", "false")
+            self.send_json(recordings_payload(local=local))
             return
 
         if path == "/api/v1/recordings/search":
@@ -7490,10 +7756,17 @@ class TVHandler(SimpleHTTPRequestHandler):
 
         if path == "/api/v1/recordings/file":
             query = parse_qs(parsed.query)
+            local = query.get("local", ["0"])[0] not in ("", "0", "false")
             self.send_recording_file(
                 query.get("name", [""])[0],
                 download=query.get("download", ["0"])[0] == "1",
+                local=local,
             )
+            return
+
+        if path == "/api/v1/recordings/upload":
+            payload, status = recording_upload_status(parse_qs(parsed.query))
+            self.send_json(payload, status=status)
             return
 
         # Static files
@@ -7674,12 +7947,38 @@ class TVHandler(SimpleHTTPRequestHandler):
             self.send_json(payload, status=status)
             return
 
+        if parsed.path == "/api/v1/recordings/upload":
+            try:
+                length = int(self.headers.get("Content-Length", -1))
+            except (TypeError, ValueError):
+                length = -1
+            if length < 0:
+                payload, status = api_v1_error("Content-Length is required", 400, "invalid_upload")
+                self.send_json(payload, status=status)
+                return
+            if length > RECORDING_UPLOAD_CHUNK_MAX:
+                payload, status = api_v1_error(
+                    f"upload chunk exceeds {RECORDING_UPLOAD_CHUNK_MAX // (1024 * 1024)} MiB",
+                    413, "chunk_too_large",
+                )
+                self.send_json(payload, status=status)
+                return
+            data = self.rfile.read(length) if length > 0 else b""
+            if len(data) != length:
+                payload, status = api_v1_error("incomplete upload chunk", 400, "incomplete_upload")
+                self.send_json(payload, status=status)
+                return
+            payload, status = receive_recording_upload(parse_qs(parsed.query), data)
+            self.send_json(payload, status=status)
+            return
+
         recording_routes = {
             "/api/v1/recordings": create_recording,
             "/api/v1/recordings/cancel": cancel_recording,
             "/api/v1/recordings/rules": create_recording_rule,
             "/api/v1/recordings/rules/delete": delete_recording_rule,
             "/api/v1/recordings/erase": erase_recording,
+            "/api/v1/recordings/upload/abort": abort_recording_upload,
         }
         if parsed.path in recording_routes:
             try:
@@ -7972,15 +8271,28 @@ class TVHandler(SimpleHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
 
-    def send_recording_file(self, name, download=False):
+    def send_recording_file(self, name, download=False, local=False):
         """Stream a finished tape to a browser to play or save.
 
         Range requests are honoured so the player can seek an hour-long
         recording without downloading all of it first. The file is sent in
         chunks from disk; nothing close to its size is ever held in memory.
+        On a second node, files already archived on the primary are proxied
+        from there with Range support.
         """
         path = recorder.library_file(RECORDINGS_DIR, name)
         if path is None:
+            if not local and primary_library is not None and recorder.valid_library_name(name):
+                proxied = primary_library.proxy_file(
+                    self, name, download=download, range_header=self.headers.get("Range"),
+                )
+                if proxied is not True:
+                    payload, status = api_v1_error(
+                        f"could not reach primary recordings archive: {proxied}",
+                        503, "primary_unavailable",
+                    )
+                    self.send_json(payload, status=status)
+                return
             payload, status = api_v1_error("no such recording in the library",
                                            404, "unknown_recording")
             self.send_json(payload, status=status)
@@ -8497,6 +8809,9 @@ def main():
         if peer is not None:
             print(f"Tuner pool: with the peer at {PEER_URL}")
             peer.start()
+        if primary_library is not None:
+            print(f"VCR archive: storing recordings on {PRIMARY_RECORDINGS_URL}")
+            primary_library.start()
         if EXTRA_DIGITAL_LANES:
             print(f"Extra tuners: {', '.join(f'{lane} on adapter {DIGITAL_ADAPTERS[lane]}' for lane in EXTRA_DIGITAL_LANES)}")
             threading.Thread(target=extra_tuner_worker, daemon=True).start()
@@ -8535,6 +8850,8 @@ def main():
     finally:
         host_watch_stopping.set()
         shutting_down.set()
+        if primary_library is not None:
+            primary_library.stop()
         if owns_feed:
             shutdown_recording()
             stop_all()

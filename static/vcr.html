@@ -1228,9 +1228,17 @@ function renderTapes() {
   }
   list.replaceChildren(...(rows.length ? rows : [el("li", "empty", "NO TAPES YET")]));
   const storage = state.storage;
-  $("tapes-hint").textContent = storage.free_bytes != null ? `${fmtBytes(storage.free_bytes)} FREE` : "";
+  $("tapes-hint").textContent = storage.free_bytes != null
+    ? `${fmtBytes(storage.free_bytes)} FREE` + (storage.remote ? " · ARCHIVE" : "")
+    : "";
   const roku = state.encoding.roku && inputs.some((input) => input.lane === "roku");
+  const archiveNote = storage.remote
+    ? (storage.primary_reachable
+      ? "Stored on the primary node's recordings drive; new tapes upload automatically after they finish. "
+      : "Primary recordings archive is temporarily unreachable; showing cached and local tapes. ")
+    : "";
   $("tapes-note").textContent =
+    archiveNote +
     `Play or save a tape here, or find it in the Media Library (DLNA) under Video › Folders › ${storage.directory.split("/").pop()}. ` +
     `Encoded as ${state.encoding.video}, ${state.encoding.audio}, in ${state.encoding.container}. ` +
     (roku ? `Roku tapes are ${state.encoding.roku}. ` : "") +
@@ -1247,6 +1255,10 @@ function tapeRow(tape, underOriginal, hasCopy) {
     el("span", "t", underOriginal ? "↳ AD-FREE COPY" : name),
   );
   const acts = el("span", "acts");
+  if (tape.uploading) {
+    const pct = tape.upload_progress != null ? ` ${Math.round(tape.upload_progress * 100)}%` : "";
+    acts.append(el("span", "tag warn", `FILING${pct}`));
+  }
   if (isAdFree(tape) && !underOriginal) acts.append(el("span", "tag ok", "AD-FREE"));
   const save = el("a", "osd-btn", "SAVE");
   save.href = tapeUrl(tape.name, true);

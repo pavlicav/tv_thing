@@ -49,7 +49,7 @@ Here that gives:
 | YouTube TV guide | off | auto: follows the Roku lane |
 | Digital tuner | adapter 0 | auto: feed.json's |
 | Video encoder | vaapi | the feed's environment (`tv-thing.nix`) |
-| Recordings folder | `~/tv-recordings` | auto: no `/mnt/sda1/media` here |
+| Recordings folder | `~/tv-recordings` (staging; archived to viviserv) | auto: records locally, then uploads finished tapes to viviserv's `/mnt/sda1/media/TV Recordings` and reads/proxies the shared library from there |
 | Primary's address | `100.68.34.34` (viviserv's Tailscale address) | `~/.config/tv-thing/host.json` |
 | Peer's address | `100.68.34.34` | auto: a second node pools with its primary (section 4) |
 | Second digital tuner | adapter 1 (`digital-b`) | auto: the first DVB adapter besides the digital tuner's |
